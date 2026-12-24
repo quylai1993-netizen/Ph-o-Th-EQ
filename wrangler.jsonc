@@ -1,6 +1,6 @@
 {
   // Tên này phải trùng với tên Worker trên Cloudflare
-  "name": "phao-thu",
+  "name": "ph-o-th-eq",
   "main": "worker.js",
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
