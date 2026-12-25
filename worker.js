@@ -70,7 +70,7 @@ export class Room extends DurableObject {
     this.timer ??= setInterval(() => this.check(), 4000);
     return new Response(null, { status: 101, webSocket: client });
   }
-  peers() { return [...this.p].map(([id, x]) => ({ id, nm: x.nm, cap: x.cap })); }
+  peers() { return [...this.p].map(([id, x]) => ({ id, nm: x.nm, cap: x.cap, tb: x.tb })); }
   // hỏi phòng tài khoản xem người này đúng là ai, cấp bậc gì
   async nhanDien(id, me, the) {
     if (Date.now() - (me.hoi || 0) < 3000 || typeof the !== "string" || the.length > 100) return;
@@ -79,7 +79,7 @@ export class Room extends DurableObject {
       const r = await this.env.ROOM.get(this.env.ROOM.idFromName("@tai-khoan")).fetch("https://noi-bo/noi-bo/cap", { method: "POST", body: the });
       const u = r.ok && (await r.json());
       if (!u || this.p.get(id) !== me) return;
-      me.nm = u.ten; me.cap = u.cap;
+      me.nm = u.ten; me.cap = u.cap; me.tb = u.tb;
       this.all({ k: "peers", host: this.host, peers: this.peers() });
     } catch (e) { console.error(e); }
   }
@@ -158,11 +158,15 @@ const capCua = (u) => {
   }
   return k;
 };
+// ----- cửa hàng: giá từng món (xu). Chữ đầu là ô: s súng, a giáp, g giày, m phụ kiện. Tên và tác dụng nằm ở bảng SHOP trong index.html -----
+const GIA = { s1: 250, s2: 700, s3: 1500, s4: 2600, s5: 4200, s6: 7000, a1: 200, a2: 900, a3: 2200, a4: 5000, g1: 200, g2: 900, g3: 2400, m1: 400, m2: 1000, m3: 2600, m4: 4500 };
+const O_DO = ["s", "a", "g", "m"];
+const macDung = (mac, co) => O_DO.map((o, i) => (co.includes(o + mac?.[i]) ? mac[i] | 0 : 0)); // chỉ mặc được món đã mua
 class Loi extends Error { constructor(m, s = 400) { super(m); this.s = s; } }
 
 // NÂNG CẤP MÀ KHÔNG MẤT DỮ LIỆU: dữ liệu nằm trên Cloudflare, không nằm trong file này.
 // Khi sửa code: chỉ THÊM cột hoặc bảng, không xóa, không đổi tên bảng, cột, lớp Room, "@tai-khoan"; trong wrangler.jsonc giữ nguyên name và migrations.
-const COT = ["qt", "pho", "nv", "tao", "tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "ngay", "kmay", "tdau"];
+const COT = ["qt", "pho", "nv", "tao", "tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "ngay", "kmay", "tdau", "xu"];
 // Kho sao lưu tự động: nằm ở phòng đặc biệt "@sao-luu", tách hẳn khỏi nơi chứa tài khoản
 class KhoLuu {
   constructor(kho) {
@@ -215,6 +219,13 @@ class Accounts {
     if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'pho'").toArray().length) sql.exec("ALTER TABLE nguoi ADD COLUMN pho INTEGER NOT NULL DEFAULT 0");
     // nhân vật của tài khoản: 0 đến 7, -1 là chưa chọn (tài khoản cũ)
     if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'nv'").toArray().length) sql.exec("ALTER TABLE nguoi ADD COLUMN nv INTEGER NOT NULL DEFAULT -1");
+    // tiền thưởng và đồ đã mua: người chơi cũ được quy đổi 1 KPI = 1 xu
+    if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'xu'").toArray().length) {
+      sql.exec("ALTER TABLE nguoi ADD COLUMN co TEXT NOT NULL DEFAULT '[]'");
+      sql.exec("ALTER TABLE nguoi ADD COLUMN mac TEXT NOT NULL DEFAULT '[0,0,0,0]'");
+      sql.exec("ALTER TABLE nguoi ADD COLUMN xu INTEGER NOT NULL DEFAULT 0");
+      sql.exec("UPDATE nguoi SET xu = kpi");
+    }
     const k = QUAN_TRI.toLowerCase();
     // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
     sql.exec("CREATE TABLE IF NOT EXISTS daxong(viec TEXT PRIMARY KEY)");
@@ -239,7 +250,7 @@ class Accounts {
       if (t.length > (req.url.endsWith("/khoiphuc") ? 2e6 : 8000)) throw new Loi("Dữ liệu quá dài", 413);
       let b; try { b = JSON.parse(t); } catch { throw new Loi("Dữ liệu không đúng"); }
       if (!b || typeof b !== "object") throw new Loi("Dữ liệu không đúng");
-      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
+      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
       this.tuLuu();
       return Response.json(await this[f](b, req), { headers: { "cache-control": "no-store" } });
@@ -323,13 +334,30 @@ class Accounts {
     this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ?", int(b.nv, 0, 7), u.id);
     return { ok: true };
   }
+  khoCua(id) { const u = this.one("SELECT xu, co, mac FROM nguoi WHERE id = ?", id); return { xu: u.xu, co: JSON.parse(u.co), tb: JSON.parse(u.mac) }; }
+  async xemKho(b) { const u = await this.ai(b); return { ...this.khoCua(u.id), gia: GIA }; }
+  async mua(b) {
+    const { id } = await this.ai(b), m = String(b.mon);
+    if (!Object.hasOwn(GIA, m)) throw new Loi("Không có món này.", 404);
+    const k = this.khoCua(id); // đọc lại rồi trừ tiền liền một mạch, bấm đúp cũng không bị trừ hai lần
+    if (k.co.includes(m)) throw new Loi("Bạn đã có món này rồi.", 409);
+    if (k.xu < GIA[m]) throw new Loi("Chưa đủ xu, còn thiếu " + (GIA[m] - k.xu) + " xu.", 402);
+    k.co.push(m); k.tb[O_DO.indexOf(m[0])] = +m.slice(1);
+    this.sql.exec("UPDATE nguoi SET xu = xu - ?, co = ?, mac = ? WHERE id = ?", GIA[m], JSON.stringify(k.co), JSON.stringify(macDung(k.tb, k.co)), id);
+    return this.khoCua(id);
+  }
+  async macDo(b) {
+    const { id } = await this.ai(b), k = this.khoCua(id);
+    this.sql.exec("UPDATE nguoi SET mac = ? WHERE id = ?", JSON.stringify(macDung(Array.isArray(b.tb) ? b.tb : [], k.co)), id);
+    return this.khoCua(id);
+  }
   async xacNhan(req) {
-    try { const u = await this.ai({ the: await req.text() }); return Response.json({ ten: u.ten, cap: capCua(u) }); } catch { return new Response("", { status: 401 }); }
+    try { const u = await this.ai({ the: await req.text() }); return Response.json({ ten: u.ten, cap: capCua(u), tb: JSON.parse(u.mac) }); } catch { return new Response("", { status: 401 }); }
   }
   async toi(b) {
     const u = await this.ai(b);
     return {
-      ten: u.ten, nv: u.nv, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
+      ten: u.ten, nv: u.nv, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), xu: u.xu, tb: JSON.parse(u.mac), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
       ls: this.sql.exec("SELECT luc, kq, nd FROM tran WHERE nguoi = ? ORDER BY luc DESC LIMIT 50", u.id).toArray().map((r) => ({ luc: r.luc, kq: r.kq, ...JSON.parse(r.nd) })),
     };
   }
@@ -368,7 +396,10 @@ class Accounts {
     this.sql.exec("UPDATE nguoi SET tran = tran + 1, thang = thang + ?, ptran = ptran + ?, pthang = pthang + ?, st = st + ?, qdung = qdung + ?, qtong = qtong + ?, qe = ? WHERE id = ?", kq > 0 ? 1 : 0, nguoi ? 1 : 0, nguoi && kq > 0 ? 1 : 0, nd.st, d, t, JSON.stringify(qe), u.id);
     this.sql.exec("DELETE FROM tran WHERE nguoi = ? AND id NOT IN (SELECT id FROM tran WHERE nguoi = ? ORDER BY luc DESC, id DESC LIMIT ?)", u.id, u.id, GIU);
     const cap = capCua(this.one("SELECT * FROM nguoi WHERE id = ?", u.id));
-    return { ok: true, kpi, ct, cu, cap };
+    // tiền thưởng: 1 KPI = 1 xu, lên bậc nào thưởng thêm 50 xu nhân số thứ tự bậc đó
+    let thuong = 0; for (let i = cu + 1; i <= cap; i++) thuong += 50 * i;
+    this.sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", kpi + thuong, u.id);
+    return { ok: true, kpi, ct, cu, cap, nhan: kpi + thuong, thuong, xu: this.khoCua(u.id).xu };
   }
   async bxh(b) {
     const u = await this.ai(b), L = (q) => this.sql.exec(q).toArray().map(({ id, kpi, qdung, pthang, ...r }) => ({ ...r, toi: id === u.id, cap: capCua({ kpi, qdung, pthang }) }));
@@ -445,6 +476,9 @@ class Accounts {
       const ten = this.ten(x?.ten), n = { ten, khoa: ten.toLowerCase(), muoi: String(x.muoi), pin: String(x.pin), qe: JSON.stringify(x.qe && typeof x.qe === "object" ? x.qe : {}) };
       if (!/^[0-9a-f]{32}$/.test(n.muoi) || !/^[0-9a-f]{64}$/.test(n.pin) || !Array.isArray(x.ls)) throw new Loi("File sao lưu không đúng.");
       for (const c of COT) n[c] = c === "nv" ? int(x.nv ?? -1, -1, 7) : int(x[c], 0, 1e14);
+      if (x.xu === undefined) n.xu = n.kpi; // bản sao lưu từ trước khi có cửa hàng
+      const doc = (t) => { try { const v = JSON.parse(t); return Array.isArray(v) ? v : []; } catch { return []; } }, co = [...new Set(doc(x.co).filter((m) => typeof m === "string" && Object.hasOwn(GIA, m)))];
+      n.co = JSON.stringify(co); n.mac = JSON.stringify(macDung(doc(x.mac), co));
       n.qt = n.khoa === QUAN_TRI.toLowerCase() ? 1 : 0; if (n.qt) n.pho = 0;
       const ls = x.ls.slice(-GIU).map((r) => { if (!Array.isArray(r) || !r[3] || typeof r[3] !== "object") throw new Loi("File sao lưu không đúng."); return [str(r[0], 60), int(r[1], 0, 1e14), int(r[2], -1, 1), JSON.stringify(r[3]).slice(0, 2000)]; });
       return [n, ls];
@@ -453,10 +487,11 @@ class Accounts {
     for (const [n, ls] of D) {
       let v = this.one("SELECT * FROM nguoi WHERE khoa = ?", n.khoa);
       if (!v) {
-        const C = ["ten", "khoa", "muoi", "pin", "qe", ...COT];
+        const C = ["ten", "khoa", "muoi", "pin", "qe", "co", "mac", ...COT];
         v = this.one(`INSERT INTO nguoi(${C.join()}) VALUES(${C.map(() => "?").join()}) RETURNING *`, ...C.map((c) => n[c])); them++;
       } else if (n.tran > v.tran || n.kpi > v.kpi) {
-        const C = ["tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi"];
+        const C = ["tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "xu"];
+        this.sql.exec("UPDATE nguoi SET co = ? WHERE id = ?", JSON.stringify([...new Set([...JSON.parse(v.co), ...JSON.parse(n.co)])]), v.id);
         this.sql.exec(`UPDATE nguoi SET ${C.map((c) => `${c} = MAX(${c}, ?)`).join()}, qe = ?, nv = CASE WHEN nv < 0 THEN ? ELSE nv END WHERE id = ?`, ...C.map((c) => n[c]), n.qtong > v.qtong ? n.qe : v.qe, n.nv, v.id); bu++;
       }
       for (const r of ls) this.sql.exec("INSERT OR IGNORE INTO tran(nguoi, ma, luc, kq, nd) VALUES(?,?,?,?,?)", v.id, ...r);
