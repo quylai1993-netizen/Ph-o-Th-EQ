@@ -250,7 +250,7 @@ class Accounts {
       if (t.length > (req.url.endsWith("/khoiphuc") ? 2e6 : 8000)) throw new Loi("Dữ liệu quá dài", 413);
       let b; try { b = JSON.parse(t); } catch { throw new Loi("Dữ liệu không đúng"); }
       if (!b || typeof b !== "object") throw new Loi("Dữ liệu không đúng");
-      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
+      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
       this.tuLuu();
       return Response.json(await this[f](b, req), { headers: { "cache-control": "no-store" } });
@@ -443,7 +443,7 @@ class Accounts {
   async quanTriChinh(b) { // việc đụng tới toàn bộ dữ liệu: phải là Quinn và nhập lại PIN
     const u = await this.ai(b);
     if (!u.qt) throw new Loi("Chỉ quản trị chính mới làm được.", 403);
-    if (!(await this.dungPin(u, b.pin))) throw new Loi("PIN không đúng.", 401);
+    if (!(await this.dungPin(u, b.pin))) throw new Loi("PIN không đúng.", 403);
   }
   async saoLuu(b) { // mỗi lần 20 tài khoản, máy người dùng gọi tiếp cho tới hết
     await this.quanTriChinh(b);
@@ -520,7 +520,14 @@ class Accounts {
     const u = await this.ai(b);
     if (u.qt) throw new Loi("Tài khoản quản trị không xóa được, để người khác không lấy mất tên này.", 403);
     if (!(await this.dungPin(u, b.pin))) throw new Loi("PIN không đúng.", 401);
-    for (const q of ["DELETE FROM tran WHERE nguoi = ?", "DELETE FROM phien WHERE nguoi = ?", "DELETE FROM nguoi WHERE id = ?"]) this.sql.exec(q, u.id);
+    this.xoaHan(u.id);
     return { ok: true };
+  }
+  xoaHan(id) { for (const q of ["DELETE FROM tran WHERE nguoi = ?", "DELETE FROM phien WHERE nguoi = ?", "DELETE FROM nguoi WHERE id = ?"]) this.sql.exec(q, id); }
+  async xoaNguoi(b) { // quản trị chính xóa người chơi, phải nhập PIN của quản trị
+    await this.quanTriChinh(b);
+    const v = this.nguoiKhac(await this.ai(b), b.ten);
+    this.xoaHan(v.id);
+    return { ok: true, ten: v.ten };
   }
 }
