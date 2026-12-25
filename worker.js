@@ -147,17 +147,8 @@ const str = (v, n) => String(v ?? "").replace(/[\u0000-\u001f<>]/g, "").slice(0,
 const VN = () => Math.floor((Date.now() + 7 * 3600000) / NGAY); // ngày theo giờ Việt Nam
 // mỗi bậc: [chức thứ mấy, KPI cần có]
 const BAC = [[0, 0], [1, 100], [1, 180], [2, 240], [2, 300], [2, 400], [3, 520], [3, 650], [3, 800], [4, 980], [4, 1200], [4, 1450], [5, 2000], [5, 2500], [6, 3200], [6, 4000], [7, 5000], [7, 6200], [8, 8000], [9, 10000]];
-// điều kiện vào chức: [câu QE đúng, trận thắng người khác]
-const DK = [[0, 0], [3, 0], [8, 0], [20, 2], [40, 5], [70, 10], [110, 18], [160, 30], [230, 50], [300, 75]];
-const capCua = (u) => {
-  let k = 0;
-  while (k < BAC.length - 1) {
-    const n = k + 1, d = DK[BAC[n][0]];
-    if (u.kpi < BAC[n][1] || u.qdung < d[0] || u.pthang < d[1]) break;
-    k = n;
-  }
-  return k;
-};
+// lên bậc chỉ cần đủ KPI
+const capCua = (u) => { let k = 0; while (k < BAC.length - 1 && u.kpi >= BAC[k + 1][1]) k++; return k; };
 // ----- cửa hàng: giá từng món (xu). Chữ đầu là ô: s súng, a giáp, g giày, m phụ kiện. Tên và tác dụng nằm ở bảng SHOP trong index.html -----
 const GIA = { s1: 250, s2: 700, s3: 1500, s4: 2600, s5: 4200, s6: 7000, a1: 200, a2: 900, a3: 2200, a4: 5000, g1: 200, g2: 900, g3: 2400, m1: 400, m2: 1000, m3: 2600, m4: 4500 };
 const O_DO = ["s", "a", "g", "m"];
@@ -225,6 +216,18 @@ class Accounts {
       sql.exec("ALTER TABLE nguoi ADD COLUMN mac TEXT NOT NULL DEFAULT '[0,0,0,0]'");
       sql.exec("ALTER TABLE nguoi ADD COLUMN xu INTEGER NOT NULL DEFAULT 0");
       sql.exec("UPDATE nguoi SET xu = kpi");
+    }
+    // một lần: trước đây lên bậc còn cần câu QE và trận thắng người; nay bỏ, ai được lên thêm bậc thì nhận bù xu thưởng
+    sql.exec("CREATE TABLE IF NOT EXISTS daxong(viec TEXT PRIMARY KEY)");
+    if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'chikpi'").toArray().length) {
+      const DK = [[0, 0], [3, 0], [8, 0], [20, 2], [40, 5], [70, 10], [110, 18], [160, 30], [230, 50], [300, 75]];
+      for (const u of sql.exec("SELECT id, kpi, qdung, pthang FROM nguoi").toArray()) {
+        const moi = capCua(u); let c = 0, x = 0;
+        while (c < moi && u.qdung >= DK[BAC[c + 1][0]][0] && u.pthang >= DK[BAC[c + 1][0]][1]) c++;
+        for (let i = c + 1; i <= moi; i++) x += 50 * i;
+        if (x) sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", x, u.id);
+      }
+      sql.exec("INSERT INTO daxong VALUES('chikpi')");
     }
     const k = QUAN_TRI.toLowerCase();
     // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
@@ -334,6 +337,10 @@ class Accounts {
     this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ?", int(b.nv, 0, 7), u.id);
     return { ok: true };
   }
+  hang(id) { // đứng thứ mấy theo KPI, trên tổng số người đã có KPI
+    const u = this.one("SELECT kpi FROM nguoi WHERE id = ?", id), tong = this.one("SELECT COUNT(*) n FROM nguoi WHERE kpi > 0").n;
+    return { top: u.kpi > 0 ? 1 + this.one("SELECT COUNT(*) n FROM nguoi WHERE kpi > ? OR (kpi = ? AND id < ?)", u.kpi, u.kpi, id).n : 0, tong };
+  }
   khoCua(id) { const u = this.one("SELECT xu, co, mac FROM nguoi WHERE id = ?", id); return { xu: u.xu, co: JSON.parse(u.co), tb: JSON.parse(u.mac) }; }
   async xemKho(b) { const u = await this.ai(b); return { ...this.khoCua(u.id), gia: GIA }; }
   async mua(b) {
@@ -357,13 +364,14 @@ class Accounts {
   async toi(b) {
     const u = await this.ai(b);
     return {
-      ten: u.ten, nv: u.nv, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), xu: u.xu, tb: JSON.parse(u.mac), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
+      ...this.hang(u.id), ten: u.ten, nv: u.nv, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), xu: u.xu, tb: JSON.parse(u.mac), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
       ls: this.sql.exec("SELECT luc, kq, nd FROM tran WHERE nguoi = ? ORDER BY luc DESC LIMIT 50", u.id).toArray().map((r) => ({ luc: r.luc, kq: r.kq, ...JSON.parse(r.nd) })),
     };
   }
   async luu(b, req) {
     const u = await this.ai(b), m = b.t || {}, ma = str(m.ma, 60), now = Date.now(), cu = capCua(u);
     this.limit(req, "luu" + u.id, 60, 60 * PHUT);
+    const topCu = this.hang(u.id).top;
     if (!ma) throw new Loi("Thiếu mã trận");
     const kq = int(m.kq, -1, 1), nguoi = m.nguoi === true;
     const nd = { map: str(m.map, 30), mode: str(m.mode, 30), luat: str(m.luat, 20), phe: (Array.isArray(m.phe) ? m.phe : []).slice(0, 10).map((x) => str(x, 20)), st: int(m.st, 0, 9999), ha: int(m.ha, 0, 20), luot: int(m.luot, 0, 999), qd: int(m.qd, 0, 200), qt: int(m.qt, 0, 200) };
@@ -399,7 +407,7 @@ class Accounts {
     // tiền thưởng: 1 KPI = 1 xu, lên bậc nào thưởng thêm 50 xu nhân số thứ tự bậc đó
     let thuong = 0; for (let i = cu + 1; i <= cap; i++) thuong += 50 * i;
     this.sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", kpi + thuong, u.id);
-    return { ok: true, kpi, ct, cu, cap, nhan: kpi + thuong, thuong, xu: this.khoCua(u.id).xu };
+    return { ok: true, kpi, ct, cu, cap, nhan: kpi + thuong, thuong, ...this.hang(u.id), topCu, tongKpi: u.kpi + kpi, xu: this.khoCua(u.id).xu };
   }
   async bxh(b) {
     const u = await this.ai(b), L = (q) => this.sql.exec(q).toArray().map(({ id, kpi, qdung, pthang, ...r }) => ({ ...r, toi: id === u.id, cap: capCua({ kpi, qdung, pthang }) }));
