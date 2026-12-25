@@ -48,7 +48,7 @@ export class Room extends DurableObject {
     }
     const q = new URL(req.url).searchParams;
     const id = (q.get("id") || "").replace(/[^a-z0-9]/gi, "").slice(0, 16);
-    const nm = (q.get("ten") || "Người chơi").slice(0, 14);
+    const nm = (q.get("ten") || "Người chơi").slice(0, 30);
     if (!id) return new Response("Thiếu mã", { status: 400 });
     const [client, ws] = Object.values(new WebSocketPair());
     ws.accept();
@@ -292,7 +292,7 @@ class Accounts {
   }
   ten(v) {
     const n = String(v ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
-    if (!/^[\p{L}\p{M}\p{N} ._-]{2,14}$/u.test(n) || !/[\p{L}\p{N}]/u.test(n)) throw new Loi("Tên dài 2 đến 14 ký tự, chỉ gồm chữ, số, dấu cách, chấm, gạch.");
+    if (!/^[\p{L}\p{M}\p{N} ._-]{2,30}$/u.test(n) || !/[\p{L}\p{N}]/u.test(n)) throw new Loi("Tên dài 2 đến 30 ký tự, chỉ gồm chữ, số, dấu cách, chấm, gạch.");
     return n;
   }
   pinMoi(v) {
@@ -381,7 +381,7 @@ class Accounts {
     const topCu = this.hang(u.id).top;
     if (!ma) throw new Loi("Thiếu mã trận");
     const kq = int(m.kq, -1, 1), nguoi = m.nguoi === true;
-    const nd = { map: str(m.map, 30), mode: str(m.mode, 30), luat: str(m.luat, 20), phe: (Array.isArray(m.phe) ? m.phe : []).slice(0, 10).map((x) => str(x, 20)), st: int(m.st, 0, 9999), ha: int(m.ha, 0, 20), luot: int(m.luot, 0, 999), qd: int(m.qd, 0, 200), qt: int(m.qt, 0, 200) };
+    const nd = { map: str(m.map, 30), mode: str(m.mode, 30), luat: str(m.luat, 20), phe: (Array.isArray(m.phe) ? m.phe : []).slice(0, 10).map((x) => str(x, 30)), st: int(m.st, 0, 9999), ha: int(m.ha, 0, 20), luot: int(m.luot, 0, 999), qd: int(m.qd, 0, 200), qt: int(m.qt, 0, 200) };
     nd.qd = Math.min(nd.qd, nd.qt);
     const luc = int(m.luc, now - 30 * NGAY, now);
     if (this.one("SELECT id FROM tran WHERE nguoi = ? AND ma = ?", u.id, ma)) return { ok: true, trung: true, cap: cu, cu, kpi: 0, ct: [] };
