@@ -40,8 +40,12 @@ export class Room extends DurableObject {
     this.timer = null;
   }
   async fetch(req) {
-    if (new URL(req.url).pathname === "/noi-bo/cap") return (this.acc ??= new Accounts(this.ctx.storage.sql)).xacNhan(req);
-    if (new URL(req.url).pathname.startsWith("/api/tk/")) return (this.acc ??= new Accounts(this.ctx.storage.sql)).handle(req);
+    const duong = new URL(req.url).pathname;
+    if (duong === "/noi-bo/luu") return Response.json((this.luu ??= new KhoLuu(this.ctx.storage)).lam(await req.json()));
+    if (duong === "/noi-bo/cap" || duong.startsWith("/api/tk/")) {
+      this.acc ??= new Accounts(this.ctx.storage.sql, this.ctx, this.env);
+      return duong === "/noi-bo/cap" ? this.acc.xacNhan(req) : this.acc.handle(req);
+    }
     const q = new URL(req.url).searchParams;
     const id = (q.get("id") || "").replace(/[^a-z0-9]/gi, "").slice(0, 16);
     const nm = (q.get("ten") || "Người chơi").slice(0, 14);
@@ -125,7 +129,9 @@ export class Room extends DurableObject {
 
 /* ===== TÀI KHOẢN ===== */
 const QUAN_TRI = "Quinn"; // tài khoản mang tên này luôn là quản trị, và chỉ một mình tên này
-const PHUT = 60000, NGAY = 86400000, GIU = 200; // giữ 200 trận gần nhất mỗi người
+// tài khoản quản trị có sẵn, không cần tạo. Ở đây chỉ có PIN đã băm; đổi PIN trong game thì PIN mới được giữ
+const QT_PIN = { muoi: "a611ccde75d638f1686f93ef92f7056c", bam: "68e5f71e3f933f770b1167791fd4174f7784d7a959b68c46b141fece917dfa38" };
+const PHUT = 60000, NGAY = 86400000, GIU = 1000; // giữ chi tiết 1000 trận gần nhất mỗi người, còn tổng số trận và KPI thì giữ mãi
 const hex = (b) => [...new Uint8Array(b)].map((v) => v.toString(16).padStart(2, "0")).join("");
 const rnd = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
 const sha = async (t) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)));
@@ -154,9 +160,47 @@ const capCua = (u) => {
 };
 class Loi extends Error { constructor(m, s = 400) { super(m); this.s = s; } }
 
+// NÂNG CẤP MÀ KHÔNG MẤT DỮ LIỆU: dữ liệu nằm trên Cloudflare, không nằm trong file này.
+// Khi sửa code: chỉ THÊM cột hoặc bảng, không xóa, không đổi tên bảng, cột, lớp Room, "@tai-khoan"; trong wrangler.jsonc giữ nguyên name và migrations.
+const COT = ["qt", "pho", "nv", "tao", "tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "ngay", "kmay", "tdau"];
+// Kho sao lưu tự động: nằm ở phòng đặc biệt "@sao-luu", tách hẳn khỏi nơi chứa tài khoản
+class KhoLuu {
+  constructor(kho) {
+    this.kho = kho; this.sql = kho.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS ban(id INTEGER PRIMARY KEY, n INTEGER NOT NULL, xong INTEGER NOT NULL DEFAULT 0)"); // id là thời điểm sao lưu
+    this.sql.exec("CREATE TABLE IF NOT EXISTS muc(ban INTEGER NOT NULL, stt INTEGER NOT NULL, nd TEXT NOT NULL, PRIMARY KEY(ban, stt)) WITHOUT ROWID");
+  }
+  lam(b) {
+    const s = this.sql;
+    if (b.viec === "them") {
+      this.kho.transactionSync(() => {
+        s.exec("INSERT OR IGNORE INTO ban(id, n) VALUES(?, 0)", b.ban);
+        for (const x of b.ds) {
+          let t = JSON.stringify(x);
+          while (t.length > 6e5 && x.ls.length) { x.ls = x.ls.slice(Math.ceil(x.ls.length / 4)); t = JSON.stringify(x); }
+          s.exec("INSERT INTO muc SELECT ?, COALESCE(MAX(stt), 0) + 1, ? FROM muc WHERE ban = ?", b.ban, t, b.ban);
+        }
+        s.exec("UPDATE ban SET n = n + ? WHERE id = ?", b.ds.length, b.ban);
+      });
+    } else if (b.viec === "xong") {
+      this.kho.transactionSync(() => {
+        s.exec("UPDATE ban SET xong = 1 WHERE id = ?", b.ban);
+        // giữ: 3 bản mới nhất, bản cuối của mỗi ngày trong 14 ngày có chơi, và bản nhiều tài khoản nhất
+        const L = s.exec("SELECT id, n FROM ban WHERE xong = 1 ORDER BY id DESC").toArray(), ngay = new Set(), giu = new Set();
+        L.forEach((x, i) => { const d = Math.floor((x.id + 7 * 3600000) / NGAY); if (i < 3 || (!ngay.has(d) && ngay.size < 14)) giu.add(x.id); ngay.add(d); });
+        if (L.length) giu.add(L.reduce((a, x) => (x.n > a.n ? x : a)).id);
+        for (const { id, xong } of s.exec("SELECT id, xong FROM ban").toArray()) if (!giu.has(id) && (xong || id < b.ban)) { s.exec("DELETE FROM muc WHERE ban = ?", id); s.exec("DELETE FROM ban WHERE id = ?", id); }
+      });
+    } else if (b.viec === "ds") return s.exec("SELECT id, n FROM ban WHERE xong = 1 ORDER BY id DESC").toArray();
+    else if (b.viec === "lay") return s.exec("SELECT stt, nd FROM muc WHERE ban = ? AND stt > ? ORDER BY stt LIMIT 20", b.ban, b.tu).toArray();
+    return { ok: true };
+  }
+}
+let dauGame = 0; // đổi khi game được nâng cấp
+const dau = () => { if (!dauGame) { let h = 5381; for (let i = 0; i < GAME.length; i++) h = (h * 33 ^ GAME.charCodeAt(i)) | 0; dauGame = h || 1; } return dauGame; };
 class Accounts {
-  constructor(sql) {
-    this.sql = sql;
+  constructor(sql, ctx, env) {
+    this.sql = sql; this.ctx = ctx; this.env = env;
     this.ip = new Map(); // chống dò PIN, chỉ giữ trong bộ nhớ
     sql.exec(`CREATE TABLE IF NOT EXISTS nguoi(id INTEGER PRIMARY KEY AUTOINCREMENT, khoa TEXT UNIQUE NOT NULL, ten TEXT NOT NULL, muoi TEXT NOT NULL, pin TEXT NOT NULL, qt INTEGER NOT NULL DEFAULT 0, tao INTEGER NOT NULL, sai INTEGER NOT NULL DEFAULT 0, khoaden INTEGER NOT NULL DEFAULT 0,
       tran INTEGER NOT NULL DEFAULT 0, thang INTEGER NOT NULL DEFAULT 0, ptran INTEGER NOT NULL DEFAULT 0, pthang INTEGER NOT NULL DEFAULT 0, st INTEGER NOT NULL DEFAULT 0, qdung INTEGER NOT NULL DEFAULT 0, qtong INTEGER NOT NULL DEFAULT 0, qe TEXT NOT NULL DEFAULT '{}')`);
@@ -169,7 +213,16 @@ class Accounts {
     }
     // phó quản trị: do Quinn cấp, chỉ được đặt lại PIN và mở khóa cho người thường
     if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'pho'").toArray().length) sql.exec("ALTER TABLE nguoi ADD COLUMN pho INTEGER NOT NULL DEFAULT 0");
+    // nhân vật của tài khoản: 0 đến 7, -1 là chưa chọn (tài khoản cũ)
+    if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'nv'").toArray().length) sql.exec("ALTER TABLE nguoi ADD COLUMN nv INTEGER NOT NULL DEFAULT -1");
     const k = QUAN_TRI.toLowerCase();
+    // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
+    sql.exec("CREATE TABLE IF NOT EXISTS daxong(viec TEXT PRIMARY KEY)");
+    if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'quantri'").toArray().length) {
+      sql.exec("INSERT INTO nguoi(khoa, ten, muoi, pin, qt, tao) VALUES(?,?,?,?,1,?) ON CONFLICT(khoa) DO UPDATE SET ten = excluded.ten, muoi = excluded.muoi, pin = excluded.pin, sai = 0, khoaden = 0", k, QUAN_TRI, QT_PIN.muoi, QT_PIN.bam, Date.now());
+      sql.exec("DELETE FROM phien WHERE nguoi = (SELECT id FROM nguoi WHERE khoa = ?)", k);
+      sql.exec("INSERT INTO daxong VALUES('quantri')");
+    }
     if (sql.exec("SELECT id FROM nguoi WHERE qt <> (khoa = ?) LIMIT 1", k).toArray().length) sql.exec("UPDATE nguoi SET qt = (khoa = ?)", k);
   }
   one(q, ...a) { return this.sql.exec(q, ...a).toArray()[0]; }
@@ -183,17 +236,38 @@ class Accounts {
   async handle(req) {
     try {
       const t = await req.text();
-      if (t.length > 8000) throw new Loi("Dữ liệu quá dài", 413);
+      if (t.length > (req.url.endsWith("/khoiphuc") ? 2e6 : 8000)) throw new Loi("Dữ liệu quá dài", 413);
       let b; try { b = JSON.parse(t); } catch { throw new Loi("Dữ liệu không đúng"); }
       if (!b || typeof b !== "object") throw new Loi("Dữ liệu không đúng");
-      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", mokhoa: "moKhoa", quyen: "quyen" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
+      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
+      this.tuLuu();
       return Response.json(await this[f](b, req), { headers: { "cache-control": "no-store" } });
     } catch (e) {
       if (e instanceof Loi) return Response.json({ loi: e.message }, { status: e.s });
       console.error(e);
       return Response.json({ loi: "Máy chủ gặp lỗi, thử lại sau." }, { status: 500 });
     }
+  }
+  // tự sao lưu: lần đầu có người dùng trong ngày, và lần đầu sau mỗi lần nâng cấp
+  tuLuu() {
+    const moc = "luu " + VN() + " " + dau(), now = Date.now();
+    if (this.moc === moc || now < (this.thuLai || 0)) return;
+    this.thuLai = now + 10 * PHUT; // lỗi thì 10 phút sau thử lại
+    if (this.sql.exec("SELECT viec FROM daxong WHERE viec = ?", moc).toArray().length) { this.moc = moc; return; }
+    this.ctx.waitUntil((async () => {
+      let tu = 0;
+      do { const r = this.trang(tu); if (r.ds.length) await this.goiKho({ viec: "them", ban: now, ds: r.ds }); tu = r.tiep; } while (tu);
+      await this.goiKho({ viec: "xong", ban: now });
+      this.sql.exec("DELETE FROM daxong WHERE viec LIKE 'luu %'");
+      this.sql.exec("INSERT INTO daxong VALUES(?)", moc);
+      this.moc = moc;
+    })().catch((e) => console.error("Sao lưu tự động lỗi", e)));
+  }
+  async goiKho(b) {
+    const r = await this.env.ROOM.get(this.env.ROOM.idFromName("@sao-luu")).fetch("https://noi-bo/noi-bo/luu", { method: "POST", body: JSON.stringify(b) });
+    if (!r.ok) throw new Error("Kho sao lưu trả về " + r.status);
+    return r.json();
   }
   ten(v) {
     const n = String(v ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
@@ -229,18 +303,25 @@ class Accounts {
   }
   async tao(b, req) {
     const ten = this.ten(b.ten), khoa = ten.toLowerCase(), pin = this.pinMoi(b.pin);
+    if (!/^[A-Za-z0-9 ._-]+$/.test(ten)) throw new Loi("Tên tài khoản phải viết không dấu, ví dụ Nguyen An.");
     this.limit(req, "tao", 20, 60 * PHUT);
+    const nv = b.nv === undefined ? -1 : int(b.nv, 0, 7);
     const muoi = rnd(16), h = await hashPin(pin, muoi);
     if (this.one("SELECT id FROM nguoi WHERE khoa = ?", khoa)) throw new Loi("Tên này có người dùng rồi. Chọn tên khác, hoặc bấm Đăng nhập nếu là của bạn.", 409);
     const qt = khoa === QUAN_TRI.toLowerCase() ? 1 : 0;
-    const { id } = this.one("INSERT INTO nguoi(khoa, ten, muoi, pin, qt, tao) VALUES(?,?,?,?,?,?) RETURNING id", khoa, ten, muoi, h, qt, Date.now());
-    return { the: await this.phien(id), ten, qt: !!qt };
+    const { id } = this.one("INSERT INTO nguoi(khoa, ten, muoi, pin, qt, tao, nv) VALUES(?,?,?,?,?,?,?) RETURNING id", khoa, ten, muoi, h, qt, Date.now(), nv);
+    return { the: await this.phien(id), ten, nv, qt: !!qt };
   }
   async vao(b, req) {
     this.limit(req, "vao", 40, 10 * PHUT);
     const u = this.one("SELECT * FROM nguoi WHERE khoa = ?", this.ten(b.ten).toLowerCase());
     if (!u || !(await this.dungPin(u, b.pin))) throw new Loi("Sai tên hoặc PIN.", 401);
-    return { the: await this.phien(u.id), ten: u.ten, qt: !!u.qt };
+    return { the: await this.phien(u.id), ten: u.ten, nv: u.nv, qt: !!u.qt };
+  }
+  async doiNv(b) {
+    const u = await this.ai(b);
+    this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ?", int(b.nv, 0, 7), u.id);
+    return { ok: true };
   }
   async xacNhan(req) {
     try { const u = await this.ai({ the: await req.text() }); return Response.json({ ten: u.ten, cap: capCua(u) }); } catch { return new Response("", { status: 401 }); }
@@ -248,7 +329,7 @@ class Accounts {
   async toi(b) {
     const u = await this.ai(b);
     return {
-      ten: u.ten, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
+      ten: u.ten, nv: u.nv, qt: !!u.qt, pho: !!u.pho, cap: capCua(u), kpi: u.kpi, tao: u.tao, tran: u.tran, thang: u.thang, ptran: u.ptran, pthang: u.pthang, st: u.st, qdung: u.qdung, qtong: u.qtong, qe: JSON.parse(u.qe),
       ls: this.sql.exec("SELECT luc, kq, nd FROM tran WHERE nguoi = ? ORDER BY luc DESC LIMIT 50", u.id).toArray().map((r) => ({ luc: r.luc, kq: r.kq, ...JSON.parse(r.nd) })),
     };
   }
@@ -324,9 +405,63 @@ class Accounts {
   async danhSach(b) {
     const u = await this.laQuanTri(b), now = Date.now();
     return {
-      chu: !!u.qt,
+      chu: !!u.qt, luu: u.qt ? await this.goiKho({ viec: "ds" }).catch(() => []) : undefined,
       ds: this.sql.exec("SELECT * FROM nguoi ORDER BY khoa LIMIT 500").toArray().map((n) => ({ ten: n.ten, cap: capCua(n), kpi: n.kpi, tran: n.tran, tao: n.tao, qt: !!n.qt, pho: !!n.pho, khoa: n.khoaden > now, toi: n.id === u.id })),
     };
+  }
+  async quanTriChinh(b) { // việc đụng tới toàn bộ dữ liệu: phải là Quinn và nhập lại PIN
+    const u = await this.ai(b);
+    if (!u.qt) throw new Loi("Chỉ quản trị chính mới làm được.", 403);
+    if (!(await this.dungPin(u, b.pin))) throw new Loi("PIN không đúng.", 401);
+  }
+  async saoLuu(b) { // mỗi lần 20 tài khoản, máy người dùng gọi tiếp cho tới hết
+    await this.quanTriChinh(b);
+    return this.trang(int(b.tu, 0, 1e12));
+  }
+  trang(tu) {
+    const L = this.sql.exec("SELECT * FROM nguoi WHERE id > ? ORDER BY id LIMIT 20", tu).toArray();
+    return {
+      tiep: L.length === 20 ? L[19].id : 0,
+      ds: L.map(({ id, khoa, sai, khoaden, ...n }) => ({ ...n, qe: JSON.parse(n.qe), ls: this.sql.exec("SELECT ma, luc, kq, nd FROM tran WHERE nguoi = ? ORDER BY id", id).toArray().map((r) => [r.ma, r.luc, r.kq, JSON.parse(r.nd)]) })),
+    };
+  }
+  async khoiPhuc(b) { // chỉ thêm phần đang thiếu, không bao giờ xóa hay làm giảm dữ liệu đang có
+    await this.quanTriChinh(b);
+    if (!Array.isArray(b.ds)) throw new Loi("File sao lưu không đúng.");
+    return this.nhap(b.ds);
+  }
+  async khoiPhucTuDong(b) {
+    await this.quanTriChinh(b);
+    const ban = int(b.ban, 0, 1e14); let tu = 0, them = 0, bu = 0;
+    if (!(await this.goiKho({ viec: "ds" })).some((x) => x.id === ban)) throw new Loi("Bản sao lưu này không còn.", 404);
+    for (;;) {
+      const L = await this.goiKho({ viec: "lay", ban, tu });
+      if (!L.length) return { them, bu };
+      const r = this.nhap(L.map((x) => JSON.parse(x.nd))); them += r.them; bu += r.bu; tu = L[L.length - 1].stt;
+    }
+  }
+  nhap(ds) {
+    const D = ds.map((x) => {
+      const ten = this.ten(x?.ten), n = { ten, khoa: ten.toLowerCase(), muoi: String(x.muoi), pin: String(x.pin), qe: JSON.stringify(x.qe && typeof x.qe === "object" ? x.qe : {}) };
+      if (!/^[0-9a-f]{32}$/.test(n.muoi) || !/^[0-9a-f]{64}$/.test(n.pin) || !Array.isArray(x.ls)) throw new Loi("File sao lưu không đúng.");
+      for (const c of COT) n[c] = c === "nv" ? int(x.nv ?? -1, -1, 7) : int(x[c], 0, 1e14);
+      n.qt = n.khoa === QUAN_TRI.toLowerCase() ? 1 : 0; if (n.qt) n.pho = 0;
+      const ls = x.ls.slice(-GIU).map((r) => { if (!Array.isArray(r) || !r[3] || typeof r[3] !== "object") throw new Loi("File sao lưu không đúng."); return [str(r[0], 60), int(r[1], 0, 1e14), int(r[2], -1, 1), JSON.stringify(r[3]).slice(0, 2000)]; });
+      return [n, ls];
+    });
+    let them = 0, bu = 0;
+    for (const [n, ls] of D) {
+      let v = this.one("SELECT * FROM nguoi WHERE khoa = ?", n.khoa);
+      if (!v) {
+        const C = ["ten", "khoa", "muoi", "pin", "qe", ...COT];
+        v = this.one(`INSERT INTO nguoi(${C.join()}) VALUES(${C.map(() => "?").join()}) RETURNING *`, ...C.map((c) => n[c])); them++;
+      } else if (n.tran > v.tran || n.kpi > v.kpi) {
+        const C = ["tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi"];
+        this.sql.exec(`UPDATE nguoi SET ${C.map((c) => `${c} = MAX(${c}, ?)`).join()}, qe = ?, nv = CASE WHEN nv < 0 THEN ? ELSE nv END WHERE id = ?`, ...C.map((c) => n[c]), n.qtong > v.qtong ? n.qe : v.qe, n.nv, v.id); bu++;
+      }
+      for (const r of ls) this.sql.exec("INSERT OR IGNORE INTO tran(nguoi, ma, luc, kq, nd) VALUES(?,?,?,?,?)", v.id, ...r);
+    }
+    return { them, bu };
   }
   async datLai(b) { // đặt lại PIN cho người quên
     const u = await this.laQuanTri(b), p = this.pinMoi(b.moi), v = this.nguoiKhac(u, b.ten);
