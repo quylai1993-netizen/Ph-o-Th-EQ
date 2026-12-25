@@ -4,10 +4,10 @@
 import { DurableObject } from "cloudflare:workers";
 import GAME from "./index.html"; // toàn bộ game nằm trong file này
 
-const MAX = 16; // 10 người chơi, còn lại xem
+const MAX = 40; // 10 người chơi và 30 khán giả
 const HOST_ONLY = new Set(["lob", "go", "st", "end", "crt"]);
 const KEEP = new Set(["fire", "act", "ult", "pass", "crt"]); // gửi lại cho người vào giữa lượt
-const RELAY = new Set([...HOST_ONLY, ...KEEP, "mv", "tk", "seat", "chr", "need"]);
+const RELAY = new Set([...HOST_ONLY, ...KEEP, "mv", "tk", "seat", "chr", "need", "xem"]);
 
 export default {
   async fetch(req, env) {
@@ -52,7 +52,7 @@ export class Room extends DurableObject {
     if (!id) return new Response("Thiếu mã", { status: 400 });
     const [client, ws] = Object.values(new WebSocketPair());
     ws.accept();
-    if (!this.p.has(id) && this.p.size >= MAX) {
+    if (!this.p.has(id) && this.p.size >= MAX && !this.dangChoi(id)) { // người đang chơi rớt mạng luôn vào lại được
       ws.close(4001, "Phòng đầy");
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -70,7 +70,9 @@ export class Room extends DurableObject {
     this.timer ??= setInterval(() => this.check(), 4000);
     return new Response(null, { status: 101, webSocket: client });
   }
-  peers() { return [...this.p].map(([id, x]) => ({ id, nm: x.nm, cap: x.cap, tb: x.tb })); }
+  peers() { return [...this.p].map(([id, x]) => ({ id, nm: x.nm, cap: x.cap, tb: x.tb, nv: x.nv })); }
+  coGhe(m, id) { return !!m && Array.isArray(m.sl) && m.sl.some((q) => q && q.pid === id); }
+  dangChoi(id) { return this.coGhe(this.go, id); }
   // hỏi phòng tài khoản xem người này đúng là ai, cấp bậc gì
   async nhanDien(id, me, the) {
     if (Date.now() - (me.hoi || 0) < 3000 || typeof the !== "string" || the.length > 100) return;
@@ -79,7 +81,7 @@ export class Room extends DurableObject {
       const r = await this.env.ROOM.get(this.env.ROOM.idFromName("@tai-khoan")).fetch("https://noi-bo/noi-bo/cap", { method: "POST", body: the });
       const u = r.ok && (await r.json());
       if (!u || this.p.get(id) !== me) return;
-      me.nm = u.ten; me.cap = u.cap; me.tb = u.tb;
+      me.nm = u.ten; me.cap = u.cap; me.tb = u.tb; me.nv = u.nv;
       this.all({ k: "peers", host: this.host, peers: this.peers() });
     } catch (e) { console.error(e); }
   }
@@ -102,6 +104,8 @@ export class Room extends DurableObject {
       m = { k: "tk", n: m.n | 0, i: m.i === undefined ? undefined : m.i | 0, e: m.e === undefined ? undefined : m.e | 0, g: m.g === undefined ? undefined : m.g | 0, to: m.to === undefined ? undefined : m.to | 0, s: typeof m.s === "string" ? [...m.s.replace(/[\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")].slice(0, 30).join("") : undefined };
     }
     if (!m || !RELAY.has(m.k) || (HOST_ONLY.has(m.k) && id !== this.host)) return;
+    // khán giả chỉ xem và chat, không gửi được lệnh bắn hay di chuyển
+    if (this.go && id !== this.host && (KEEP.has(m.k) || m.k === "mv") && !this.dangChoi(id)) return;
     m.f = id;
     if (m.k === "lob") this.lob = m;
     if (m.k === "go") { this.go = m; this.st = null; this.log = []; }
@@ -112,7 +116,10 @@ export class Room extends DurableObject {
   }
   leave(id) {
     this.p.delete(id);
-    if (this.host === id) this.host = this.p.keys().next().value ?? null;
+    if (this.host === id) { // ưu tiên giao phòng cho người đang có ghế chơi
+      const L = [...this.p.keys()];
+      this.host = L.find((x) => this.coGhe(this.go || this.lob, x)) ?? L[0] ?? null;
+    }
     if (this.p.size) this.all({ k: "peers", host: this.host, peers: this.peers() });
     else {
       clearInterval(this.timer);
@@ -359,7 +366,7 @@ class Accounts {
     return this.khoCua(id);
   }
   async xacNhan(req) {
-    try { const u = await this.ai({ the: await req.text() }); return Response.json({ ten: u.ten, cap: capCua(u), tb: JSON.parse(u.mac) }); } catch { return new Response("", { status: 401 }); }
+    try { const u = await this.ai({ the: await req.text() }); return Response.json({ ten: u.ten, cap: capCua(u), tb: JSON.parse(u.mac), nv: u.nv }); } catch { return new Response("", { status: 401 }); }
   }
   async toi(b) {
     const u = await this.ai(b);
