@@ -5,9 +5,9 @@ import { DurableObject } from "cloudflare:workers";
 import GAME from "./index.html"; // toàn bộ game nằm trong file này
 
 const MAX = 40; // 10 người chơi và 30 khán giả
-const HOST_ONLY = new Set(["lob", "go", "st", "end", "crt"]);
+const HOST_ONLY = new Set(["lob", "go", "st", "end", "crt", "cz"]);
 const KEEP = new Set(["fire", "act", "ult", "pass", "crt"]); // gửi lại cho người vào giữa lượt
-const RELAY = new Set([...HOST_ONLY, ...KEEP, "mv", "tk", "seat", "chr", "need", "xem"]);
+const RELAY = new Set([...HOST_ONLY, ...KEEP, "mv", "tk", "seat", "chr", "need", "xem", "rd", "ci"]);
 
 export default {
   async fetch(req, env) {
@@ -35,6 +35,7 @@ export class Room extends DurableObject {
     super(ctx, env);
     this.p = new Map(); // id -> { ws, nm, seen }
     this.host = null;
+    this.cam = new Map(); // người bị chủ phòng mời ra -> tới lúc nào mới được vào lại
     this.lob = this.go = this.st = null;
     this.log = [];
     this.timer = null;
@@ -56,6 +57,10 @@ export class Room extends DurableObject {
       ws.close(4001, "Phòng đầy");
       return new Response(null, { status: 101, webSocket: client });
     }
+    if (this.biCam("#" + id) || this.biCam(nm.toLowerCase())) {
+      ws.close(4004, "Bị mời ra");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     const old = this.p.get(id);
     if (old) try { old.ws.close(4002, "Mở ở nơi khác"); } catch {}
     const me = { ws, nm, seen: Date.now() };
@@ -71,6 +76,16 @@ export class Room extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
   peers() { return [...this.p].map(([id, x]) => ({ id, nm: x.nm, cap: x.cap, tb: x.tb, nv: x.nv })); }
+  biCam(k) { const t = this.cam.get(k); if (t && t > Date.now()) return true; this.cam.delete(k); return false; }
+  moiRa(id) {
+    const x = this.p.get(id);
+    if (!x) return;
+    const toi = Date.now() + 5 * PHUT;
+    this.cam.set("#" + id, toi);
+    if (x.cap !== undefined) this.cam.set(x.nm.toLowerCase(), toi); // tên đã xác nhận bằng tài khoản
+    try { x.ws.close(4004, "Bị mời ra"); } catch {}
+    this.leave(id);
+  }
   coGhe(m, id) { return !!m && Array.isArray(m.sl) && m.sl.some((q) => q && q.pid === id); }
   dangChoi(id) { return this.coGhe(this.go, id); }
   // hỏi phòng tài khoản xem người này đúng là ai, cấp bậc gì
@@ -81,6 +96,7 @@ export class Room extends DurableObject {
       const r = await this.env.ROOM.get(this.env.ROOM.idFromName("@tai-khoan")).fetch("https://noi-bo/noi-bo/cap", { method: "POST", body: the });
       const u = r.ok && (await r.json());
       if (!u || this.p.get(id) !== me) return;
+      if (this.biCam(u.ten.toLowerCase())) { me.nm = u.ten; me.cap = u.cap; try { me.ws.close(4004, "Bị mời ra"); } catch {} return this.leave(id); }
       me.nm = u.ten; me.cap = u.cap; me.tb = u.tb; me.nv = u.nv;
       this.all({ k: "peers", host: this.host, peers: this.peers() });
     } catch (e) { console.error(e); }
@@ -96,6 +112,7 @@ export class Room extends DurableObject {
     let m;
     try { m = JSON.parse(d); } catch { return; }
     if (m && m.k === "the") return void this.nhanDien(id, me, m.the);
+    if (m && m.k === "kick") { if (id === this.host && typeof m.id === "string" && m.id !== id) this.moiRa(m.id); return; }
     if (m && m.k === "tk") { // chat, biểu cảm: tối đa 30 ký tự, 8 tin mỗi 10 giây
       const now = Date.now();
       me.tin = (me.tin || []).filter((t) => now - t < 10000);
@@ -105,13 +122,19 @@ export class Room extends DurableObject {
     }
     if (!m || !RELAY.has(m.k) || (HOST_ONLY.has(m.k) && id !== this.host)) return;
     // khán giả chỉ xem và chat, không gửi được lệnh bắn hay di chuyển
-    if (this.go && id !== this.host && (KEEP.has(m.k) || m.k === "mv") && !this.dangChoi(id)) return;
+    if (this.go && id !== this.host && (KEEP.has(m.k) || m.k === "mv" || m.k === "ci") && !this.dangChoi(id)) return;
     m.f = id;
     if (m.k === "lob") this.lob = m;
     if (m.k === "go") { this.go = m; this.st = null; this.log = []; }
     if (m.k === "st") { this.st = m; this.log = []; }
     if (m.k === "end") { this.go = this.st = null; this.log = []; }
+    if (m.k === "ci") { // chế độ Crazy: thao tác chỉ gửi cho chủ phòng, chủ phòng gom lại thành khung "cz"
+      const h = this.p.get(this.host);
+      if (h) try { h.ws.send(JSON.stringify(m)); } catch {}
+      return;
+    }
     if (KEEP.has(m.k) && this.log.length < 80) this.log.push(m);
+    if (m.k === "cz" && this.log.length < 240) this.log.push(m);
     this.all(m, id);
   }
   leave(id) {
@@ -126,6 +149,7 @@ export class Room extends DurableObject {
       this.timer = null;
       this.lob = this.go = this.st = null;
       this.log = [];
+      this.cam.clear();
     }
   }
   check() { // máy im lặng quá lâu coi như rớt mạng
@@ -153,18 +177,30 @@ const str = (v, n) => String(v ?? "").replace(/[\u0000-\u001f<>]/g, "").slice(0,
 // ----- cấp bậc: 20 bậc, từ Intern tới Chairman (phải khớp bảng BAC trong index.html) -----
 const VN = () => Math.floor((Date.now() + 7 * 3600000) / NGAY); // ngày theo giờ Việt Nam
 // mỗi bậc: [chức thứ mấy, KPI cần có]
-const BAC = [[0, 0], [1, 100], [1, 180], [2, 240], [2, 300], [2, 400], [3, 520], [3, 650], [3, 800], [4, 980], [4, 1200], [4, 1450], [5, 2000], [5, 2500], [6, 3200], [6, 4000], [7, 5000], [7, 6200], [8, 8000], [9, 10000]];
+// từ Assistant Manager trở lên, mỗi bậc cần thêm lượng KPI gấp 3 lần trước đây
+const BAC = [[0, 0], [1, 100], [1, 180], [2, 240], [2, 300], [2, 400], [3, 520], [3, 650], [3, 800], [4, 1340], [4, 2000], [4, 2750], [5, 4400], [5, 5900], [6, 8000], [6, 10400], [7, 13400], [7, 17000], [8, 22400], [9, 28400]];
+const BAC_CU = [0, 100, 180, 240, 300, 400, 520, 650, 800, 980, 1200, 1450, 2000, 2500, 3200, 4000, 5000, 6200, 8000, 10000]; // mức cũ, chỉ dùng để giữ cấp cho người đã đạt
+const capCu = (kpi) => { let k = 0; while (k < BAC_CU.length - 1 && kpi >= BAC_CU[k + 1]) k++; return k; };
 // lên bậc chỉ cần đủ KPI
-const capCua = (u) => { let k = 0; while (k < BAC.length - 1 && u.kpi >= BAC[k + 1][1]) k++; return k; };
-// ----- cửa hàng: giá từng món (xu). Chữ đầu là ô: s súng, a giáp, g giày, m phụ kiện. Tên và tác dụng nằm ở bảng SHOP trong index.html -----
-const GIA = { s1: 250, s2: 700, s3: 1500, s4: 2600, s5: 4200, s6: 7000, a1: 200, a2: 900, a3: 2200, a4: 5000, g1: 200, g2: 900, g3: 2400, m1: 400, m2: 1000, m3: 2600, m4: 4500 };
-const O_DO = ["s", "a", "g", "m"];
+// giu: cấp đã đạt trước khi nâng mức KPI, không bao giờ bị tụt dưới cấp này
+const capCua = (u) => { let k = 0; while (k < BAC.length - 1 && u.kpi >= BAC[k + 1][1]) k++; return Math.max(k, Math.min(BAC.length - 1, u.giu | 0)); };
+// ----- cửa hàng: giá từng món (xu). Chữ đầu là ô: s vũ khí, a áo, g giày, m đeo lưng, n nón, q quần, c áo choàng, t thắt lưng, k kính. Tên và tác dụng nằm ở bảng SHOP trong index.html -----
+const GIA = { s1: 250, s2: 700, s3: 1500, s4: 2600, s5: 4200, s6: 7000, a1: 200, a2: 900, a3: 2200, a4: 5000, g1: 200, g2: 900, g3: 2400, m1: 400, m2: 1000, m3: 2600,
+  s7: 1100, s8: 1900, s9: 2200, s10: 3400, s11: 2900, s12: 5400, a5: 700, a6: 1500, a7: 3200, g4: 600, g5: 1700, g6: 1900, m5: 1500, m6: 1800, m7: 2100,
+  n1: 150, n2: 300, n3: 600, n4: 900, n5: 1500, n6: 2200, n7: 3800, q1: 200, q2: 700, q3: 1200, q4: 2300, q5: 4200,
+  c1: 300, c2: 900, c3: 1800, c4: 1300, c5: 3000, c6: 4500, t1: 150, t2: 800, t3: 1600, t4: 1900, t5: 3500, k1: 200, k2: 450, k3: 1000, k4: 2400, k5: 3600 };
+const XU_THEM = { t5: 10 }; // món nào đang mặc thì được thêm bao nhiêu % xu sau trận
+const O_DO = ["s", "a", "g", "m", "n", "q", "c", "t", "k"]; // chỉ được thêm vào cuối, vì dữ liệu cũ lưu theo thứ tự này
+// Áo choàng Chairman từng là m4, nay nằm ở ô áo choàng với mã c6
+const doiMa = (co, mac) => [co.map((m) => (m === "m4" ? "c6" : m)), mac[3] === 4 && !mac[6] ? O_DO.map((_, i) => (i === 3 ? 0 : i === 6 ? 6 : mac[i] | 0)) : mac];
 const macDung = (mac, co) => O_DO.map((o, i) => (co.includes(o + mac?.[i]) ? mac[i] | 0 : 0)); // chỉ mặc được món đã mua
 class Loi extends Error { constructor(m, s = 400) { super(m); this.s = s; } }
 
 // NÂNG CẤP MÀ KHÔNG MẤT DỮ LIỆU: dữ liệu nằm trên Cloudflare, không nằm trong file này.
 // Khi sửa code: chỉ THÊM cột hoặc bảng, không xóa, không đổi tên bảng, cột, lớp Room, "@tai-khoan"; trong wrangler.jsonc giữ nguyên name và migrations.
-const COT = ["qt", "pho", "nv", "tao", "tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "ngay", "kmay", "tdau", "xu"];
+const COT = ["qt", "pho", "nv", "tao", "tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "ngay", "kmay", "tdau", "xu", "giu"];
+// số trận mới giữa hai lần ghi: cùng nhân vật thì tính hết, đã đổi nhân vật thì chia đôi
+const chiaNv = (a, t, nv, tran) => { const n = tran - (t?.tran || 0); if (n <= 0) return; const L = [t ? t.nv : nv, nv]; for (const i of L) if (Number.isInteger(i) && i >= 0 && i < 8) a[i] += n / 2; };
 // Kho sao lưu tự động: nằm ở phòng đặc biệt "@sao-luu", tách hẳn khỏi nơi chứa tài khoản
 class KhoLuu {
   constructor(kho) {
@@ -194,7 +230,14 @@ class KhoLuu {
         for (const { id, xong } of s.exec("SELECT id, xong FROM ban").toArray()) if (!giu.has(id) && (xong || id < b.ban)) { s.exec("DELETE FROM muc WHERE ban = ?", id); s.exec("DELETE FROM ban WHERE id = ?", id); }
       });
     } else if (b.viec === "ds") return s.exec("SELECT id, n FROM ban WHERE xong = 1 ORDER BY id DESC").toArray();
-    else if (b.viec === "lay") return s.exec("SELECT stt, nd FROM muc WHERE ban = ? AND stt > ? ORDER BY stt LIMIT 20", b.ban, b.tu).toArray();
+    else if (b.viec === "nv") { // ước số trận theo nhân vật: nhân vật và số trận của từng người qua các bản sao lưu
+      const d = {}, cu = {};
+      for (const r of s.exec("SELECT json_extract(m.nd, '$.ten') ten, json_extract(m.nd, '$.nv') nv, json_extract(m.nd, '$.tran') tran FROM muc m JOIN ban b ON b.id = m.ban WHERE b.xong = 1 ORDER BY m.ban, m.stt")) {
+        const k = String(r.ten).toLowerCase(), n = r.tran | 0, t = cu[k], a = d[k] ??= Array(8).fill(0);
+        chiaNv(a, t, r.nv, n); cu[k] = { nv: r.nv, tran: n };
+      }
+      return Object.keys(d).map((k) => ({ k, d: d[k], cuoi: cu[k] }));
+    } else if (b.viec === "lay") return s.exec("SELECT stt, nd FROM muc WHERE ban = ? AND stt > ? ORDER BY stt LIMIT 20", b.ban, b.tu).toArray();
     return { ok: true };
   }
 }
@@ -229,12 +272,25 @@ class Accounts {
     if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'chikpi'").toArray().length) {
       const DK = [[0, 0], [3, 0], [8, 0], [20, 2], [40, 5], [70, 10], [110, 18], [160, 30], [230, 50], [300, 75]];
       for (const u of sql.exec("SELECT id, kpi, qdung, pthang FROM nguoi").toArray()) {
-        const moi = capCua(u); let c = 0, x = 0;
+        const moi = capCu(u.kpi); let c = 0, x = 0;
         while (c < moi && u.qdung >= DK[BAC[c + 1][0]][0] && u.pthang >= DK[BAC[c + 1][0]][1]) c++;
         for (let i = c + 1; i <= moi; i++) x += 50 * i;
         if (x) sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", x, u.id);
       }
       sql.exec("INSERT INTO daxong VALUES('chikpi')");
+    }
+    // một lần: nâng mức KPI từ Manager trở lên. Ai đã đạt cấp nào thì giữ nguyên cấp đó
+    if (!sql.exec("SELECT name FROM pragma_table_info('nguoi') WHERE name = 'giu'").toArray().length) {
+      sql.exec("ALTER TABLE nguoi ADD COLUMN giu INTEGER NOT NULL DEFAULT 0");
+      for (const u of sql.exec("SELECT id, kpi FROM nguoi WHERE kpi > 0").toArray()) sql.exec("UPDATE nguoi SET giu = ? WHERE id = ?", capCu(u.kpi), u.id);
+      sql.exec("UPDATE nguoi SET kmay = kmay / 3"); // giới hạn đấu máy trong ngày cũng đổi từ 150 thành 50
+    }
+    if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'aochoang'").toArray().length) {
+      for (const u of sql.exec("SELECT id, co, mac FROM nguoi WHERE co LIKE '%m4%'").toArray()) {
+        const [co, mac] = doiMa(JSON.parse(u.co), JSON.parse(u.mac));
+        sql.exec("UPDATE nguoi SET co = ?, mac = ? WHERE id = ?", JSON.stringify(co), JSON.stringify(macDung(mac, co)), u.id);
+      }
+      sql.exec("INSERT INTO daxong VALUES('aochoang')");
     }
     const k = QUAN_TRI.toLowerCase();
     // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
@@ -263,12 +319,29 @@ class Accounts {
       const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
       this.tuLuu();
+      await (this.nvDoi ??= this.nvMot().catch((e) => { console.error("Chưa tính được nhân vật hay chơi", e); }));
       return Response.json(await this[f](b, req), { headers: { "cache-control": "no-store" } });
     } catch (e) {
       if (e instanceof Loi) return Response.json({ loi: e.message }, { status: e.s });
       console.error(e);
       return Response.json({ loi: "Máy chủ gặp lỗi, thử lại sau." }, { status: 500 });
     }
+  }
+  // một lần: tài khoản đang có được đặt nhân vật mặc định là nhân vật đã chơi nhiều nhất
+  async nvMot() {
+    const xong = () => this.sql.exec("SELECT viec FROM daxong WHERE viec = 'nvnhieu'").toArray().length;
+    if (xong()) return;
+    const L = await this.goiKho({ viec: "nv" });
+    if (xong()) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const x of L) {
+        const u = this.one("SELECT id, nv, tran FROM nguoi WHERE khoa = ?", x.k); if (!u) continue;
+        chiaNv(x.d, x.cuoi, u.nv, u.tran);
+        const m = Math.max(...x.d);
+        if (m > (x.d[u.nv] || 0)) this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ?", x.d.indexOf(m), u.id);
+      }
+      this.sql.exec("INSERT INTO daxong VALUES('nvnhieu')");
+    });
   }
   // tự sao lưu: lần đầu có người dùng trong ngày, và lần đầu sau mỗi lần nâng cấp
   tuLuu() {
@@ -341,7 +414,7 @@ class Accounts {
   }
   async doiNv(b) {
     const u = await this.ai(b);
-    this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ?", int(b.nv, 0, 7), u.id);
+    this.sql.exec("UPDATE nguoi SET nv = ? WHERE id = ? AND nv < 0", int(b.nv, 0, 7), u.id); // nhân vật chọn một lần khi tạo tài khoản
     return { ok: true };
   }
   hang(id) { // đứng thứ mấy theo KPI, trên tổng số người đã có KPI
@@ -392,8 +465,8 @@ class Accounts {
       if (!Object.hasOwn(qe, c) && Object.keys(qe).length >= 30 || c === "__proto__" || !tong) continue;
       qe[c] = [(qe[c]?.[0] || 0) + dung, (qe[c]?.[1] || 0) + tong]; d += dung; t += tong;
     }
-    // điểm KPI: trận quá ngắn thì không tính; đấu với máy tối đa 150 mỗi ngày
-    const ct = [], ngay = VN(), moi = u.ngay !== ngay;
+    // điểm KPI: trận quá ngắn thì không tính; đấu với máy và boss chỉ được 1/3, tối đa 50 mỗi ngày
+    let ct = []; const ngay = VN(), moi = u.ngay !== ngay;
     let kpi = 0, kmay = moi ? 0 : u.kmay, tdau = moi ? 0 : u.tdau;
     const cong = (n, v) => { if (v > 0) { kpi += v; ct.push([n, v]); } };
     if (nd.luot >= 3) {
@@ -402,9 +475,10 @@ class Accounts {
       cong("Sát thương", Math.min(15, Math.floor(nd.st / 20)));
       cong("Hạ gục", Math.min(20, nd.ha * 5));
       cong("Câu QE đúng", Math.min(30, nd.qd * 3));
-      if (!nguoi && kpi + kmay > 150) { kpi = Math.max(0, 150 - kmay); ct.push(["Đủ 150 điểm đấu máy hôm nay", 0]); }
+      if (!nguoi) { kpi = Math.round(kpi / 3); ct = [["Đấu với máy, KPI chia 3", kpi]]; }
+      if (!nguoi && kpi + kmay > 50) { kpi = Math.max(0, 50 - kmay); ct = [["Đủ 50 điểm đấu máy hôm nay", kpi]]; }
       if (!nguoi) kmay += kpi;
-      if (kq > 0 && !tdau) { tdau = 1; cong("Thắng đầu tiên trong ngày", 30); }
+      if (kq > 0 && !tdau) { tdau = 1; cong("Thắng đầu tiên trong ngày", nguoi ? 30 : 10); }
     } else ct.push(["Trận dưới 3 lượt không tính điểm", 0]);
     this.sql.exec("UPDATE nguoi SET kpi = kpi + ?, ngay = ?, kmay = ?, tdau = ? WHERE id = ?", kpi, ngay, kmay, tdau, u.id);
     this.sql.exec("INSERT INTO tran(nguoi, ma, luc, kq, nd) VALUES(?,?,?,?,?)", u.id, ma, luc, kq, JSON.stringify(nd));
@@ -412,16 +486,17 @@ class Accounts {
     this.sql.exec("DELETE FROM tran WHERE nguoi = ? AND id NOT IN (SELECT id FROM tran WHERE nguoi = ? ORDER BY luc DESC, id DESC LIMIT ?)", u.id, u.id, GIU);
     const cap = capCua(this.one("SELECT * FROM nguoi WHERE id = ?", u.id));
     // tiền thưởng: 1 KPI = 1 xu, lên bậc nào thưởng thêm 50 xu nhân số thứ tự bậc đó
+    const mac = JSON.parse(u.mac); let them = 0; O_DO.forEach((o, i) => { them += XU_THEM[o + mac[i]] || 0; }); them = Math.floor(kpi * them / 100);
     let thuong = 0; for (let i = cu + 1; i <= cap; i++) thuong += 50 * i;
-    this.sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", kpi + thuong, u.id);
-    return { ok: true, kpi, ct, cu, cap, nhan: kpi + thuong, thuong, ...this.hang(u.id), topCu, tongKpi: u.kpi + kpi, xu: this.khoCua(u.id).xu };
+    this.sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", kpi + thuong + them, u.id);
+    return { ok: true, kpi, ct, cu, cap, nhan: kpi + thuong + them, thuong, ...this.hang(u.id), topCu, tongKpi: u.kpi + kpi, xu: this.khoCua(u.id).xu };
   }
   async bxh(b) {
-    const u = await this.ai(b), L = (q) => this.sql.exec(q).toArray().map(({ id, kpi, qdung, pthang, ...r }) => ({ ...r, toi: id === u.id, cap: capCua({ kpi, qdung, pthang }) }));
+    const u = await this.ai(b), L = (q) => this.sql.exec(q).toArray().map(({ id, kpi, qdung, pthang, giu, ...r }) => ({ ...r, toi: id === u.id, cap: capCua({ kpi, giu }) }));
     return {
-      kpi: L("SELECT id, ten, kpi, qdung, pthang, kpi a, tran b FROM nguoi WHERE kpi > 0 ORDER BY kpi DESC, id LIMIT 200").sort((x, y) => y.cap - x.cap || y.a - x.a).slice(0, 30),
-      thang: L("SELECT id, ten, kpi, qdung, pthang, pthang a, ptran b FROM nguoi WHERE ptran > 0 ORDER BY pthang DESC, ptran ASC, id LIMIT 30"),
-      qe: L("SELECT id, ten, kpi, qdung, pthang, qdung a, qtong b FROM nguoi WHERE qtong >= 10 ORDER BY 1.0 * qdung / qtong DESC, qtong DESC LIMIT 30"),
+      kpi: L("SELECT id, ten, kpi, giu, qdung, pthang, kpi a, tran b FROM nguoi WHERE kpi > 0 ORDER BY kpi DESC, id LIMIT 30"),
+      thang: L("SELECT id, ten, kpi, giu, qdung, pthang, pthang a, ptran b FROM nguoi WHERE ptran > 0 ORDER BY pthang DESC, ptran ASC, id LIMIT 30"),
+      qe: L("SELECT id, ten, kpi, giu, qdung, pthang, qdung a, qtong b FROM nguoi WHERE qtong >= 10 ORDER BY 1.0 * qdung / qtong DESC, qtong DESC LIMIT 30"),
     };
   }
   async doiPin(b) {
@@ -491,9 +566,10 @@ class Accounts {
       const ten = this.ten(x?.ten), n = { ten, khoa: ten.toLowerCase(), muoi: String(x.muoi), pin: String(x.pin), qe: JSON.stringify(x.qe && typeof x.qe === "object" ? x.qe : {}) };
       if (!/^[0-9a-f]{32}$/.test(n.muoi) || !/^[0-9a-f]{64}$/.test(n.pin) || !Array.isArray(x.ls)) throw new Loi("File sao lưu không đúng.");
       for (const c of COT) n[c] = c === "nv" ? int(x.nv ?? -1, -1, 7) : int(x[c], 0, 1e14);
+      n.giu = x.giu === undefined ? capCu(n.kpi) : Math.min(BAC.length - 1, n.giu); // bản sao lưu trước khi nâng mức KPI
       if (x.xu === undefined) n.xu = n.kpi; // bản sao lưu từ trước khi có cửa hàng
-      const doc = (t) => { try { const v = JSON.parse(t); return Array.isArray(v) ? v : []; } catch { return []; } }, co = [...new Set(doc(x.co).filter((m) => typeof m === "string" && Object.hasOwn(GIA, m)))];
-      n.co = JSON.stringify(co); n.mac = JSON.stringify(macDung(doc(x.mac), co));
+      const doc = (t) => { try { const v = JSON.parse(t); return Array.isArray(v) ? v : []; } catch { return []; } }, [co0, mac0] = doiMa(doc(x.co), doc(x.mac)), co = [...new Set(co0.filter((m) => typeof m === "string" && Object.hasOwn(GIA, m)))];
+      n.co = JSON.stringify(co); n.mac = JSON.stringify(macDung(mac0, co));
       n.qt = n.khoa === QUAN_TRI.toLowerCase() ? 1 : 0; if (n.qt) n.pho = 0;
       const ls = x.ls.slice(-GIU).map((r) => { if (!Array.isArray(r) || !r[3] || typeof r[3] !== "object") throw new Loi("File sao lưu không đúng."); return [str(r[0], 60), int(r[1], 0, 1e14), int(r[2], -1, 1), JSON.stringify(r[3]).slice(0, 2000)]; });
       return [n, ls];
@@ -505,7 +581,7 @@ class Accounts {
         const C = ["ten", "khoa", "muoi", "pin", "qe", "co", "mac", ...COT];
         v = this.one(`INSERT INTO nguoi(${C.join()}) VALUES(${C.map(() => "?").join()}) RETURNING *`, ...C.map((c) => n[c])); them++;
       } else if (n.tran > v.tran || n.kpi > v.kpi) {
-        const C = ["tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "xu"];
+        const C = ["tran", "thang", "ptran", "pthang", "st", "qdung", "qtong", "kpi", "xu", "giu"];
         this.sql.exec("UPDATE nguoi SET co = ? WHERE id = ?", JSON.stringify([...new Set([...JSON.parse(v.co), ...JSON.parse(n.co)])]), v.id);
         this.sql.exec(`UPDATE nguoi SET ${C.map((c) => `${c} = MAX(${c}, ?)`).join()}, qe = ?, nv = CASE WHEN nv < 0 THEN ? ELSE nv END WHERE id = ?`, ...C.map((c) => n[c]), n.qtong > v.qtong ? n.qe : v.qe, n.nv, v.id); bu++;
       }
