@@ -340,7 +340,7 @@ class Accounts {
       if (t.length > (req.url.endsWith("/khoiphuc") ? 2e6 : 8000)) throw new Loi("Dữ liệu quá dài", 413);
       let b; try { b = JSON.parse(t); } catch { throw new Loi("Dữ liệu không đúng"); }
       if (!b || typeof b !== "object") throw new Loi("Dữ liệu không đúng");
-      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi", tang: "tangXu", tin: "xemTin", nhantin: "nhanTin" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
+      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi", tang: "tangXu", tin: "xemTin", nhantin: "nhanTin", xem: "xemNguoi" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
       this.tuLuu();
       await (this.nvDoi ??= this.nvMot().catch((e) => { console.error("Chưa tính được nhân vật hay chơi", e); }));
@@ -523,6 +523,12 @@ class Accounts {
       qe: L("SELECT id, ten, kpi, giu, qdung, pthang, qdung a, qtong b FROM nguoi WHERE qtong >= 10 ORDER BY 1.0 * qdung / qtong DESC, qtong DESC LIMIT 30"),
     };
   }
+  async xemNguoi(b) {
+    await this.ai(b);
+    const v = this.one("SELECT * FROM nguoi WHERE khoa = ?", this.ten(b.ten).toLowerCase());
+    if (!v) throw new Loi("Không tìm thấy người chơi này.", 404);
+    return { ...this.hang(v.id), ten: v.ten, nv: v.nv, tb: JSON.parse(v.mac), cap: capCua(v), kpi: v.kpi, tran: v.tran, thang: v.thang, ptran: v.ptran, pthang: v.pthang, qdung: v.qdung, qtong: v.qtong };
+  }
   async doiPin(b) {
     const u = await this.ai(b), p = this.pinMoi(b.moi);
     if (!(await this.dungPin(u, b.pin))) throw new Loi("PIN hiện tại không đúng.", 401);
@@ -653,7 +659,7 @@ class Accounts {
   }
   async xemTin(b) {
     const u = await this.ai(b);
-    return { xu: u.xu, tu: QUAN_TRI, ds: this.sql.exec("SELECT id, xu, loi, luc FROM tin WHERE nguoi = ? AND xem = 0 ORDER BY id LIMIT 20", u.id).toArray() };
+    return { xu: u.xu, tu: "Nhà phát hành", ds: this.sql.exec("SELECT id, xu, loi, luc FROM tin WHERE nguoi = ? AND xem = 0 ORDER BY id LIMIT 20", u.id).toArray() };
   }
   async nhanTin(b) {
     const u = await this.ai(b);
