@@ -304,10 +304,17 @@ class Accounts {
       }
       sql.exec("INSERT INTO daxong VALUES('aochoang')");
     }
+    // quà quản trị tặng: mỗi dòng là một lần tặng, xem = 1 là người nhận đã bấm nhận. Xu được cộng ngay lúc tặng
+    sql.exec("CREATE TABLE IF NOT EXISTS tin(id INTEGER PRIMARY KEY AUTOINCREMENT, ma TEXT UNIQUE, nguoi INTEGER NOT NULL, xu INTEGER NOT NULL, loi TEXT NOT NULL DEFAULT '', luc INTEGER NOT NULL, xem INTEGER NOT NULL DEFAULT 0)");
     // quà một lần: tặng người chơi Pha 500 xu vì đã báo lỗi mất hình. Chỉ cộng đúng một lần dù tải lại file bao nhiêu lần
     if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'tangpha500'").toArray().length && sql.exec("SELECT id FROM nguoi WHERE khoa = 'pha'").toArray().length) {
       sql.exec("UPDATE nguoi SET xu = xu + 500 WHERE khoa = 'pha'");
       sql.exec("INSERT INTO daxong VALUES('tangpha500')");
+    }
+    // báo cho Pha biết về 500 xu ở trên, một lần (không cộng thêm xu)
+    if (sql.exec("SELECT viec FROM daxong WHERE viec = 'tangpha500'").toArray().length && !sql.exec("SELECT viec FROM daxong WHERE viec = 'tinpha500'").toArray().length) {
+      sql.exec("INSERT INTO tin(nguoi, xu, loi, luc) SELECT id, 500, 'Cảm ơn bạn đã báo lỗi mất hình!', ? FROM nguoi WHERE khoa = 'pha'", Date.now());
+      sql.exec("INSERT INTO daxong VALUES('tinpha500')");
     }
     const k = QUAN_TRI.toLowerCase();
     // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
@@ -333,7 +340,7 @@ class Accounts {
       if (t.length > (req.url.endsWith("/khoiphuc") ? 2e6 : 8000)) throw new Loi("Dữ liệu quá dài", 413);
       let b; try { b = JSON.parse(t); } catch { throw new Loi("Dữ liệu không đúng"); }
       if (!b || typeof b !== "object") throw new Loi("Dữ liệu không đúng");
-      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
+      const F = { tao: "tao", vao: "vao", toi: "toi", tran: "luu", bxh: "bxh", pin: "doiPin", ra: "ra", xoa: "xoa", datlai: "datLai", ds: "danhSach", nv: "doiNv", mokhoa: "moKhoa", quyen: "quyen", saoluu: "saoLuu", khoiphuc: "khoiPhuc", khoiphuctd: "khoiPhucTuDong", kho: "xemKho", mua: "mua", mac: "macDo", xoanguoi: "xoaNguoi", tang: "tangXu", tin: "xemTin", nhantin: "nhanTin" }, k = new URL(req.url).pathname.slice(8), f = Object.hasOwn(F, k) && F[k];
       if (!f) throw new Loi("Không có chức năng này", 404);
       this.tuLuu();
       await (this.nvDoi ??= this.nvMot().catch((e) => { console.error("Chưa tính được nhân vật hay chơi", e); }));
@@ -544,7 +551,7 @@ class Accounts {
     const u = await this.laQuanTri(b), now = Date.now();
     return {
       chu: !!u.qt, luu: u.qt ? await this.goiKho({ viec: "ds" }).catch(() => []) : undefined,
-      ds: this.sql.exec("SELECT * FROM nguoi ORDER BY khoa LIMIT 500").toArray().map((n) => ({ ten: n.ten, cap: capCua(n), kpi: n.kpi, tran: n.tran, tao: n.tao, qt: !!n.qt, pho: !!n.pho, khoa: n.khoaden > now, toi: n.id === u.id })),
+      ds: this.sql.exec("SELECT * FROM nguoi ORDER BY khoa LIMIT 500").toArray().map((n) => ({ ten: n.ten, cap: capCua(n), kpi: n.kpi, tran: n.tran, xu: u.qt ? n.xu : undefined, tao: n.tao, qt: !!n.qt, pho: !!n.pho, khoa: n.khoaden > now, toi: n.id === u.id })),
     };
   }
   async quanTriChinh(b) { // việc đụng tới toàn bộ dữ liệu: phải là Quinn và nhập lại PIN
@@ -631,7 +638,28 @@ class Accounts {
     this.xoaHan(u.id);
     return { ok: true };
   }
-  xoaHan(id) { for (const q of ["DELETE FROM tran WHERE nguoi = ?", "DELETE FROM phien WHERE nguoi = ?", "DELETE FROM nguoi WHERE id = ?"]) this.sql.exec(q, id); }
+  xoaHan(id) { for (const q of ["DELETE FROM tran WHERE nguoi = ?", "DELETE FROM tin WHERE nguoi = ?", "DELETE FROM phien WHERE nguoi = ?", "DELETE FROM nguoi WHERE id = ?"]) this.sql.exec(q, id); }
+  async tangXu(b, req) { // chỉ quản trị chính. ma là mã của lần bấm, gửi lại do mạng chập chờn cũng chỉ cộng một lần
+    const u = await this.ai(b);
+    if (!u.qt) throw new Loi("Chỉ quản trị chính mới tặng xu được.", 403);
+    this.limit(req, "tang", 200, 60 * PHUT);
+    const v = this.nguoiKhac(u, b.ten), xu = b.xu, ma = String(b.ma ?? "");
+    if (!Number.isInteger(xu) || xu < 1 || xu > 100000) throw new Loi("Số xu phải từ 1 tới 100.000.");
+    if (!/^[\w-]{8,60}$/.test(ma)) throw new Loi("Dữ liệu không đúng");
+    const loi = [...String(b.loi ?? "").normalize("NFC").replace(/[\p{C}\s]+/gu, " ").trim()].slice(0, 80).join("");
+    if (this.one("INSERT OR IGNORE INTO tin(ma, nguoi, xu, loi, luc) VALUES(?,?,?,?,?) RETURNING id", ma, v.id, xu, loi, Date.now())) this.sql.exec("UPDATE nguoi SET xu = xu + ? WHERE id = ?", xu, v.id);
+    this.sql.exec("DELETE FROM tin WHERE xem = 1 AND luc < ?", Date.now() - 60 * 864e5);
+    return { ok: true, ten: v.ten, xu: this.one("SELECT xu FROM nguoi WHERE id = ?", v.id).xu };
+  }
+  async xemTin(b) {
+    const u = await this.ai(b);
+    return { xu: u.xu, tu: QUAN_TRI, ds: this.sql.exec("SELECT id, xu, loi, luc FROM tin WHERE nguoi = ? AND xem = 0 ORDER BY id LIMIT 20", u.id).toArray() };
+  }
+  async nhanTin(b) {
+    const u = await this.ai(b);
+    this.sql.exec("UPDATE tin SET xem = 1 WHERE nguoi = ? AND id <= ?", u.id, int(b.id, 0, 1e14));
+    return { ok: true };
+  }
   async xoaNguoi(b) { // quản trị chính xóa người chơi, phải nhập PIN của quản trị
     await this.quanTriChinh(b);
     const v = this.nguoiKhac(await this.ai(b), b.ten);
