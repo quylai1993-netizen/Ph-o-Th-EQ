@@ -304,6 +304,11 @@ class Accounts {
       }
       sql.exec("INSERT INTO daxong VALUES('aochoang')");
     }
+    // quà một lần: tặng người chơi Pha 500 xu vì đã báo lỗi mất hình. Chỉ cộng đúng một lần dù tải lại file bao nhiêu lần
+    if (!sql.exec("SELECT viec FROM daxong WHERE viec = 'tangpha500'").toArray().length && sql.exec("SELECT id FROM nguoi WHERE khoa = 'pha'").toArray().length) {
+      sql.exec("UPDATE nguoi SET xu = xu + 500 WHERE khoa = 'pha'");
+      sql.exec("INSERT INTO daxong VALUES('tangpha500')");
+    }
     const k = QUAN_TRI.toLowerCase();
     // chỉ chạy đúng một lần: tạo tài khoản quản trị, hoặc đặt lại PIN nếu tên này đã có người tạo trước
     sql.exec("CREATE TABLE IF NOT EXISTS daxong(viec TEXT PRIMARY KEY)");
